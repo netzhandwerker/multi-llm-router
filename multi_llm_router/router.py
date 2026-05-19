@@ -1,9 +1,10 @@
-"""The Router — picks a provider, calls it, falls back on error, logs cost."""
+"""The Router — picks a provider, calls it, retries on transient errors, falls back on persistent failure, logs cost."""
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import random
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -15,7 +16,7 @@ from multi_llm_router.profiles import DEFAULT_PROFILES, DEFAULT_MODELS, CHEAP_MO
 
 
 class RouterError(Exception):
-    """All providers failed."""
+    """All providers exhausted."""
 
 
 @dataclass
@@ -28,6 +29,54 @@ class ChatResponse:
     cost_usd: float
     latency_ms: int
     fallback_from: list[str] = field(default_factory=list)
+    retries: int = 0
+
+
+# Heuristik: welche Fehler sind transient und retry-würdig?
+# 429 (Rate Limit), 5xx, Timeouts, Connection-Resets.
+# 4xx (außer 429) = Konfig-Fehler → sofort skippen, kein Retry.
+_RETRYABLE_HINTS = (
+    "429",
+    "rate limit",
+    "rate_limit",
+    "timeout",
+    "timed out",
+    "connection",
+    "reset",
+    "temporarily unavailable",
+    "503",
+    "502",
+    "500",
+    "504",
+    "overloaded",
+    "service unavailable",
+)
+
+_NON_RETRYABLE_HINTS = (
+    "401",
+    "403",
+    "404",
+    "invalid api key",
+    "unauthorized",
+    "forbidden",
+    "permission",
+    "not found",
+)
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    """Best-effort classification: should we retry the same provider on this exception?"""
+    if isinstance(exc, asyncio.TimeoutError):
+        return True
+    s = (str(exc) + " " + repr(exc)).lower()
+    for hint in _NON_RETRYABLE_HINTS:
+        if hint in s:
+            return False
+    for hint in _RETRYABLE_HINTS:
+        if hint in s:
+            return True
+    # Default: unknown error → don't burn retries
+    return False
 
 
 class Router:
@@ -37,6 +86,8 @@ class Router:
         task_profiles: dict[str, list[str]] | None = None,
         models: dict[str, str] | None = None,
         max_retries_per_provider: int = 2,
+        retry_base_delay: float = 0.5,
+        retry_max_delay: float = 8.0,
         timeout_seconds: float = 30.0,
         telemetry_file: str | None = None,
     ) -> None:
@@ -44,6 +95,8 @@ class Router:
         self.task_profiles = task_profiles or DEFAULT_PROFILES
         self.models = {**DEFAULT_MODELS, **(models or {})}
         self.max_retries = max_retries_per_provider
+        self.retry_base_delay = retry_base_delay
+        self.retry_max_delay = retry_max_delay
         self.timeout = timeout_seconds
         self.telemetry_file = telemetry_file
 
@@ -59,38 +112,62 @@ class Router:
         models = CHEAP_MODELS if cheap else self.models
 
         attempted: list[str] = []
+        total_retries = 0
         last_error: Exception | None = None
 
         for provider in providers:
             if not self._provider_configured(provider):
                 continue
-            try:
-                model = models[provider]
-                t0 = time.time()
-                text, in_tokens, out_tokens = await asyncio.wait_for(
-                    self._call_provider(provider, model, messages, system, max_tokens),
-                    timeout=self.timeout,
-                )
-                latency_ms = int((time.time() - t0) * 1000)
-                cost = estimate_cost(provider, model, in_tokens, out_tokens)
-                response = ChatResponse(
-                    text=text,
-                    provider=provider,
-                    model=model,
-                    input_tokens=in_tokens,
-                    output_tokens=out_tokens,
-                    cost_usd=cost,
-                    latency_ms=latency_ms,
-                    fallback_from=attempted,
-                )
-                self._log_telemetry(response, task)
-                return response
-            except Exception as e:
-                last_error = e
-                attempted.append(provider)
-                continue
 
-        raise RouterError(f"All providers failed. Attempted: {attempted}. Last error: {last_error!r}")
+            model = models[provider]
+            provider_retries = 0
+
+            # Inner retry loop: try the same provider up to (max_retries + 1) times
+            # on transient errors before falling back to the next provider.
+            for attempt in range(self.max_retries + 1):
+                try:
+                    t0 = time.time()
+                    text, in_tokens, out_tokens = await asyncio.wait_for(
+                        self._call_provider(provider, model, messages, system, max_tokens),
+                        timeout=self.timeout,
+                    )
+                    latency_ms = int((time.time() - t0) * 1000)
+                    cost = estimate_cost(provider, model, in_tokens, out_tokens)
+                    response = ChatResponse(
+                        text=text,
+                        provider=provider,
+                        model=model,
+                        input_tokens=in_tokens,
+                        output_tokens=out_tokens,
+                        cost_usd=cost,
+                        latency_ms=latency_ms,
+                        fallback_from=list(attempted),
+                        retries=total_retries + provider_retries,
+                    )
+                    self._log_telemetry(response, task)
+                    return response
+                except Exception as e:
+                    last_error = e
+                    if attempt < self.max_retries and _is_retryable(e):
+                        provider_retries += 1
+                        delay = min(
+                            self.retry_base_delay * (2 ** attempt),
+                            self.retry_max_delay,
+                        )
+                        # Jitter ±20 % to spread retry bursts
+                        delay = delay * (0.8 + 0.4 * random.random())
+                        await asyncio.sleep(delay)
+                        continue
+                    # Either out of retries or non-retryable → fall back to next provider
+                    break
+
+            total_retries += provider_retries
+            attempted.append(provider)
+
+        raise RouterError(
+            f"All providers failed. Attempted: {attempted}. "
+            f"Total retries: {total_retries}. Last error: {last_error!r}"
+        )
 
     def _provider_configured(self, provider: str) -> bool:
         keys = {
@@ -129,6 +206,7 @@ class Router:
             "latency_ms": response.latency_ms,
             "task": task,
             "fallback_from": response.fallback_from or None,
+            "retries": response.retries,
         }
         p = Path(self.telemetry_file)
         p.parent.mkdir(parents=True, exist_ok=True)

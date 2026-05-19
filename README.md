@@ -1,58 +1,81 @@
 # multi-llm-router
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](#)
 
-Production-grade router for **Anthropic Claude, OpenAI, Google Gemini, and AWS Bedrock** with automatic failover, cost tracking per request, and pluggable provider preferences.
+Anbieter-Router für **Anthropic Claude, OpenAI, Google Gemini und AWS Bedrock** mit Failover, Retry-Logik und Kosten-Telemetrie pro Request.
 
-Pick one provider per call (or let the router pick). Get telemetry whether you wanted it or not. Switch from US-API to EU-Bedrock without rewriting your app.
+Ein Provider pro Aufruf — oder den Router wählen lassen. Telemetrie immer dabei. Wechsel von US-API zu EU-Bedrock ohne App-Umbau.
 
-## The problem
+## Status
 
-LLM apps in production drift into three problems:
+v0.1.1. Aus produktivem Einsatz unter [netzhandwerker.de](https://netzhandwerker.de) extrahiert.
+Für regulierte Produktion ohne eigene Prüfung nicht empfohlen.
 
-1. **Vendor lock-in.** All your code calls `anthropic.messages.create(...)` directly. Switching to OpenAI means rewriting every prompt.
-2. **No cost visibility.** Your bill goes up but you don't know which feature spent what.
-3. **Outages.** When Anthropic has an incident, your whole product is down. When OpenAI 429s you at 3 AM, no fallback.
+## Was funktioniert
 
-## What this does
+- Sequentielles Fallback zwischen vier Anbietern (Anthropic, OpenAI, Gemini, Bedrock)
+- Retry pro Anbieter bei transienten Fehlern (HTTP 429, 5xx, Timeouts) mit Exponential Backoff + Jitter
+- Auth-Fehler (401, 403) überspringen Retries und fallen sofort zum nächsten Anbieter
+- Task-Profile (`code`, `vision`, `cheap`, `german`, `eu-only`)
+- Kosten-Schätzung pro Aufruf in USD
+- JSONL-Telemetrie-Log mit Anbieter, Modell, Tokens, Latenz, Retries, Fallback-Pfad
+- Async-First (`asyncio`)
+
+## Bekannte Grenzen
+
+- Kein Streaming (`stream=true`) — kommt in v0.2
+- Kein Tool-Calling / Function-Calling — kommt in v0.2
+- Kein Structured Output (JSON-Mode) — kommt in v0.3
+- Retry-Klassifizierung basiert auf String-Heuristik der Fehlermeldung, nicht auf provider-spezifischen Exception-Klassen — kann bei exotischen Fehlern danebenliegen
+- Kein OpenTelemetry-Export — nur lokale JSONL
+- Bedrock-Adapter nur für Anthropic-Modelle auf Bedrock getestet (Claude über AWS), nicht für andere Bedrock-Modelle
+
+## Das Problem
+
+LLM-Apps in Produktion driften in drei Probleme:
+
+1. **Vendor-Lock-in.** Code ruft `anthropic.messages.create(...)` direkt. Wechsel zu OpenAI = jeden Prompt umschreiben.
+2. **Keine Kosten-Sichtbarkeit.** Rechnung steigt, aber unklar welches Feature was kostet.
+3. **Ausfälle.** Wenn Anthropic einen Incident hat, ist das gesamte Produkt offline. OpenAI gibt um 03:00 Uhr 429 zurück — kein Fallback.
+
+## Was der Router macht
 
 ```
                   ┌──────────────┐
-   your_app  ────▶│    Router    │
+   deine_app ────▶│    Router    │
                   └──────┬───────┘
-                         │
+                         │ retry + fallback
         ┌────────────────┼────────────────┬───────────────┐
         │                │                │               │
    ┌────▼─────┐    ┌─────▼──────┐  ┌──────▼─────┐  ┌──────▼─────┐
    │Anthropic │    │   Gemini   │  │   OpenAI   │  │  Bedrock   │
    │  (US)    │    │  (Google)  │  │   (US)     │  │  (EU)      │
    └──────────┘    └────────────┘  └────────────┘  └────────────┘
-        │                │                │               │
-        └────────────────┴────────┬───────┴───────────────┘
                                   │
                           ┌───────▼────────┐
-                          │   Telemetry    │
-                          │   JSON log     │
+                          │   Telemetrie   │
+                          │   JSON-Log     │
                           └────────────────┘
 ```
 
-You write provider-agnostic code:
+Du schreibst Anbieter-agnostischen Code:
 
 ```python
 from multi_llm_router import Router
 
 router = Router(preference=["anthropic", "bedrock", "gemini"])
-reply = await router.chat([{"role": "user", "content": "Hello"}])
+reply = await router.chat([{"role": "user", "content": "Hallo"}])
 ```
 
-The router:
-1. Tries Anthropic first
-2. On failure (HTTP 5xx, rate limit, timeout) falls back to Bedrock
-3. On second failure, falls back to Gemini
-4. Logs cost in EUR/USD, latency, provider, model, and token counts to JSON
+Was der Router macht:
+1. Anthropic versuchen
+2. Bei transientem Fehler (429, 5xx, Timeout) bis zu zweimal retryen mit Exponential Backoff (0,5s → 1s → 2s, jeweils ±20 % Jitter)
+3. Bei dauerhaftem Fehler oder Auth-Problem auf Bedrock fallen
+4. Bei zweitem Ausfall auf Gemini
+5. Latenz, Kosten, Tokens, Anbieter und Retry-Anzahl als JSON loggen
 
-## Quickstart
+## Schnellstart
 
 ```bash
 pip install multi-llm-router
@@ -65,24 +88,19 @@ from multi_llm_router import Router
 async def main():
     router = Router()
     response = await router.chat(
-        messages=[{"role": "user", "content": "What is 2 + 2?"}],
-        system="You are a helpful assistant.",
+        messages=[{"role": "user", "content": "Was ist 2 + 2?"}],
+        system="Du bist ein hilfreicher Assistent.",
     )
     print(response.text)
-    print(f"Cost: ${response.cost_usd:.4f} via {response.provider}")
+    print(f"Kosten: ${response.cost_usd:.4f} via {response.provider}")
+    print(f"Retries: {response.retries}, Fallback-Pfad: {response.fallback_from}")
 
 asyncio.run(main())
 ```
 
-Output:
-```
-4.
-Cost: $0.0012 via anthropic
-```
+## Konfiguration
 
-## Configuration
-
-By environment variables — pick the providers you actually have keys for:
+Per Umgebungsvariablen — nur die Anbieter, für die du Keys hast:
 
 ```bash
 ANTHROPIC_API_KEY=sk-ant-...
@@ -90,110 +108,86 @@ GEMINI_API_KEY=...
 OPENAI_API_KEY=sk-...
 AWS_ACCESS_KEY_ID=...
 AWS_SECRET_ACCESS_KEY=...
-AWS_REGION=eu-central-1   # for Bedrock Frankfurt
+AWS_REGION=eu-central-1   # für Bedrock Frankfurt
 ```
 
-Or programmatically:
+Oder programmatisch:
 
 ```python
 router = Router(
-    preference=["bedrock", "anthropic"],    # Bedrock first for EU residency
-    anthropic_model="claude-sonnet-4-6",
-    bedrock_model="eu.anthropic.claude-sonnet-4-20250514-v1:0",
-    max_retries_per_provider=2,
-    timeout_seconds=30,
-    telemetry_file="./llm-costs.jsonl",
+    preference=["bedrock", "anthropic"],    # Bedrock zuerst für EU-Residency
+    max_retries_per_provider=2,             # bis zu 2 Retries vor Fallback
+    retry_base_delay=0.5,                   # erste Wartezeit in Sekunden
+    retry_max_delay=8.0,                    # Obergrenze pro Retry
+    timeout_seconds=30.0,                   # Timeout pro Versuch
+    telemetry_file="/var/log/llm-router.jsonl",
 )
 ```
 
-## Per-task routing
+## Retry-Logik im Detail
 
-Different providers shine at different tasks. Route accordingly:
+Bei jedem Anbieter wird der Aufruf bis zu `max_retries_per_provider + 1` Mal versucht (Standard: 3 Versuche insgesamt). Retryen passiert nur bei transienten Fehlern:
 
-```python
-router = Router()
+**Retry-würdig** (Heuristik per String-Match auf Exception):
+- HTTP 429 (Rate Limit)
+- HTTP 5xx (Server-Fehler)
+- `asyncio.TimeoutError`
+- Connection-Resets, "service unavailable", "overloaded"
 
-# Coding — Claude
-code = await router.chat(messages=[...], task="code")
+**Sofort skippen** (kein Retry, gleich zum nächsten Anbieter):
+- HTTP 401, 403, 404
+- "invalid api key", "unauthorized", "forbidden"
 
-# Vision — Gemini
-caption = await router.chat(messages=[...], task="vision")
+**Unbekannte Fehler:** Standard ist *nicht retryen*. Lieber zum nächsten Anbieter fallen als Retries auf etwas Kaputtes verschwenden.
 
-# Cheap classification — Gemini Flash or GPT-4o-mini
-label = await router.chat(messages=[...], task="cheap")
-```
+Exponential Backoff: `base_delay × 2^attempt`, gecappt bei `max_delay`, mit ±20 % Jitter um Retry-Bursts zu entzerren.
 
-Task profiles in `multi_llm_router/profiles.py` are customizable.
-
-## Cost tracking
-
-Every call emits a line to the telemetry file (JSONL):
-
-```json
-{"ts": "2026-05-19T15:23:00Z", "provider": "anthropic", "model": "claude-sonnet-4-6", "input_tokens": 142, "output_tokens": 88, "cost_usd": 0.00132, "latency_ms": 1840, "task": null, "fallback_from": null}
-```
-
-Pipe into your dashboard of choice:
-
-```bash
-tail -f llm-costs.jsonl | jq -c '{provider, cost_usd}'
-```
-
-Or aggregate daily:
-
-```bash
-jq -s 'group_by(.provider) | map({provider: .[0].provider, total: map(.cost_usd) | add})' llm-costs.jsonl
-```
-
-## Pricing reference (May 2026)
-
-Hardcoded rates per provider/model in `multi_llm_router/pricing.py`. Update them when the providers do.
-
-| Provider | Model | Input ($/M) | Output ($/M) |
-|---|---|---|---|
-| anthropic | claude-sonnet-4-6 | $3.00 | $15.00 |
-| anthropic | claude-haiku-4-5 | $0.25 | $1.25 |
-| anthropic | claude-opus-4-7 | $15.00 | $75.00 |
-| openai | gpt-4o | $2.50 | $10.00 |
-| openai | gpt-4o-mini | $0.15 | $0.60 |
-| gemini | gemini-2.5-flash | $0.075 | $0.30 |
-| bedrock | claude-sonnet-4 (eu-central-1) | $3.00 | $15.00 |
-
-## Failover behavior
+## Task-Profile
 
 ```python
-router = Router(
-    preference=["anthropic", "bedrock", "gemini"],
-    max_retries_per_provider=2,
-)
+# Code-spezifisch
+await router.chat(messages, task="code")          # anthropic → bedrock → openai
+
+# Vision/Multimodal
+await router.chat(messages, task="vision")        # gemini → anthropic → openai
+
+# Günstige Klassifizierung
+await router.chat(messages, task="cheap")         # gemini-flash → gpt-4o-mini
+
+# Deutsch-spezifisch
+await router.chat(messages, task="german")        # anthropic → bedrock
+
+# EU-Datenresidenz erforderlich (DSGVO)
+await router.chat(messages, task="eu-only")       # nur bedrock
 ```
 
-Failure conditions that trigger fallback:
-- HTTP 5xx
-- HTTP 429 (rate limit) after retries exhausted
-- Network timeout
-- Empty response
+## Tests
 
-The provider that succeeded is recorded as `fallback_from=<previous_provider>` in telemetry, so you can spot reliability problems.
+```bash
+pip install -e .[all]
+pip install pytest pytest-asyncio
+pytest
+```
 
-## What this is not
+Tests decken ab:
+- Retry-Klassifizierung (`_is_retryable`)
+- Erfolg ohne Fallback
+- Retry → Erfolg
+- Retries erschöpft → Fallback
+- Auth-Fehler → sofortiger Fallback ohne Retry
+- Alle Anbieter versagen → `RouterError`
+- Nicht-konfigurierte Anbieter werden übersprungen
 
-- **Not a prompt library** — write your own prompts
-- **Not a fine-tuning framework** — use providers' own tools
-- **Not a streaming layer** for now (v2 roadmap)
-- **Not free** — you pay each provider directly
+## Roadmap
 
-## Architecture decisions
+- **v0.2:** Streaming, Tool-Calling, provider-spezifische Exception-Klassen (statt String-Heuristik)
+- **v0.3:** Structured Output (JSON-Mode), OpenTelemetry-Export
+- **v0.4:** Per-Request-Budget-Limits, Soft-Quotas
 
-- **Async only.** Sync wrappers exist but async is canonical. LLM calls are slow; sync just wastes connections.
-- **No prompt caching across providers.** Each provider's caching is incompatible; we don't pretend otherwise.
-- **JSONL telemetry, not OpenTelemetry.** Easier to grep, easier to script. OTel can be a thin wrapper on top.
-- **Hardcoded pricing.** Yes, you'll forget to update it. The library prints a warning if any model is older than 6 months.
+## Lizenz
 
-## License
+MIT. Siehe `LICENSE`.
 
-MIT.
+## Autor
 
-## Author
-
-Built by [Daniel Wesseling](https://github.com/danielwesseling) at [Die Netzhandwerker](https://netzhandwerker.de). In production use behind FINN (chatbot) and Robert (voice agent prototype).
+[Daniel Wesseling](https://github.com/danielwesseling) · [Die Netzhandwerker](https://netzhandwerker.de) · daniel@netzhandwerker.de
